@@ -83,20 +83,28 @@ def set_cache(key: str, data: Any, ttl_seconds: int = DEFAULT_CACHE_TTL) -> bool
 def invalidate_cache(pattern: str) -> int:
     """
     Cache Invalidation / Purge:
-    Deletes all keys matching a wildcard pattern (e.g. 'menu:*').
+    Non-blocking purge of all keys matching a wildcard pattern (e.g. 'menu:*')
+    using cursor-based SCAN + asynchronous UNLINK in batches of 100.
     Called whenever an admin updates menu items or toggles stock.
-    Returns the number of keys deleted.
+    Returns the number of keys unlinked.
     """
     if not redis_client:
         return 0
 
     try:
-        matching_keys = redis_client.keys(pattern)
-        if matching_keys:
-            deleted_count = redis_client.delete(*matching_keys)
+        deleted_count = 0
+        batch = []
+        for key in redis_client.scan_iter(match=pattern, count=100):
+            batch.append(key)
+            if len(batch) >= 100:
+                deleted_count += redis_client.unlink(*batch)
+                batch.clear()
+        if batch:
+            deleted_count += redis_client.unlink(*batch)
+
+        if deleted_count:
             print(f"[Cache] Purged {deleted_count} cached Redis keys matching '{pattern}'")
-            return deleted_count
-        return 0
+        return deleted_count
     except Exception as e:
         print(f"[Cache] Redis PURGE error for pattern '{pattern}': {e}")
         return 0

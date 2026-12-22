@@ -219,3 +219,53 @@ def test_update_profile_validation_errors():
     }
     res_b = client.put("/api/auth/profile", json=invalid_address_payload, headers=headers)
     assert res_b.status_code == 422
+
+
+
+# 4. REDIS ATOMIC LUA RATE LIMITER TEST
+
+def test_redis_lua_rate_limiter_enforces_limit_and_ttl(monkeypatch):
+    """
+    Verifies that the Redis Lua rate limiter counts atomically, attaches a valid
+    TTL (never -1), and raises HTTP 429 with Retry-After once the limit is exceeded.
+    """
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.cache import redis_client
+    from app.routes.auth import check_rate_limit
+
+    assert redis_client is not None, "Redis must be running for rate-limit test."
+
+    # Temporarily bypass the pytest shortcut so check_rate_limit runs for real
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("DISABLE_RATE_LIMITING", "false")
+
+    test_ip = "203.0.113.55"
+    unique_prefix = f"test_lua_{uuid.uuid4().hex[:8]}"
+    redis_key = f"rate_limit:{unique_prefix}:{test_ip}"
+
+    fake_request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": [(b"x-forwarded-for", test_ip.encode("latin-1"))],
+        "client": ("10.0.0.2", 12345),
+    })
+
+    try:
+        # First 3 requests within limit should succeed
+        for _ in range(3):
+            check_rate_limit(fake_request, unique_prefix, max_requests=3, window_seconds=30)
+
+        # Verify Lua atomically attached a finite TTL (never -1)
+        ttl = redis_client.ttl(redis_key)
+        assert 0 < ttl <= 30
+
+        # 4th request must be blocked with 429 Too Many Requests + Retry-After
+        with pytest.raises(HTTPException) as exc_info:
+            check_rate_limit(fake_request, unique_prefix, max_requests=3, window_seconds=30)
+
+        assert exc_info.value.status_code == 429
+        assert "Retry-After" in exc_info.value.headers
+    finally:
+        redis_client.delete(redis_key)

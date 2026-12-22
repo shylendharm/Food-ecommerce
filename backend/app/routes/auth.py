@@ -44,6 +44,19 @@ RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS", 60))
 # Fallback in-memory tracking if Redis is unreachable: { cache_key: [timestamps] }
 _in_memory_rate_limits = {}
 
+_RATE_LIMIT_LUA = """
+local current = redis.call("INCR", KEYS[1])
+local window = tonumber(ARGV[1])
+if current == 1 then
+    redis.call("EXPIRE", KEYS[1], window)
+end
+local ttl = redis.call("TTL", KEYS[1])
+if ttl < 0 then
+    redis.call("EXPIRE", KEYS[1], window)
+    ttl = window
+end
+return {current, ttl}
+"""
 
 def check_rate_limit(
     request: Request,
@@ -65,15 +78,15 @@ def check_rate_limit(
     client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "127.0.0.1")
     cache_key = f"rate_limit:{key_prefix}:{client_ip}"
 
-    # Redis rate limit check
+    # Redis atomic Lua rate limit check (1 round trip, crash-safe TTL)
     if redis_client:
         try:
-            current_attempts = redis_client.incr(cache_key)
-            if current_attempts == 1:
-                redis_client.expire(cache_key, window_seconds)
+            script = redis_client.register_script(_RATE_LIMIT_LUA)
+            current_attempts, ttl = script(keys=[cache_key], args=[window_seconds])
+            current_attempts = int(current_attempts)
+            ttl = int(ttl)
 
             if current_attempts > max_requests:
-                ttl = redis_client.ttl(cache_key)
                 retry_after = ttl if ttl > 0 else window_seconds
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -83,7 +96,7 @@ def check_rate_limit(
             return
         except HTTPException:
             raise
-        except Exception as exc:
+        except Exception:
             # Redis connection failure: degrade gracefully to in-memory fallback
             pass
 

@@ -139,3 +139,38 @@ def test_redis_performance_benchmark():
     print(f"=======================================================")
 
     assert res_hit.status_code == 200
+
+
+# 5. UNIT TEST: NON-BLOCKING SCAN + UNLINK INVALIDATION
+
+def test_invalidate_cache_uses_scan_and_unlink(monkeypatch):
+    """
+    Verifies invalidate_cache iterates with SCAN and deletes in batches via UNLINK,
+    never calling blocking KEYS or synchronous DELETE.
+    """
+    import app.cache as cache_module
+
+    unlinked_batches = []
+    matched_keys = [f"menu:item_{i}" for i in range(150)]
+
+    class FakeRedis:
+        def keys(self, pattern):
+            raise AssertionError("Blocking KEYS command must not be used")
+
+        def delete(self, *args):
+            raise AssertionError("Synchronous DELETE command should be replaced with UNLINK")
+
+        def scan_iter(self, match=None, count=None):
+            assert match == "menu:*"
+            assert count == 100
+            return iter(matched_keys)
+
+        def unlink(self, *keys):
+            unlinked_batches.append(list(keys))
+            return len(keys)
+
+    monkeypatch.setattr(cache_module, "redis_client", FakeRedis())
+
+    removed = invalidate_cache("menu:*")
+    assert removed == 150
+    assert [len(batch) for batch in unlinked_batches] == [100, 50]
